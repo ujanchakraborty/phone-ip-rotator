@@ -1,3 +1,3 @@
-ip-log.csv
+ip-log*.csv
 *.log
 
