@@ -74,7 +74,7 @@ function Say($msg, $color = "Gray") { Write-Host ("{0}  {1}" -f (Get-Date -Forma
 function Invoke-Adb($serial) { & $adb -s $serial @args 2>$null }
 function Write-Log($evt, $label, $ip, $pcIp = "", $sw = "") {
   $g = Get-Geo $ip
-  "$(Get-Date -Format s),$evt,$label,$ip,$($g[0]),""$($g[1])"",$pcIp,$sw" | Add-Content -Encoding utf8 $log
+  "$(Get-Date -Format s),$evt,""$label"",$ip,$($g[0]),""$($g[1])"",$pcIp,$sw" | Add-Content -Encoding utf8 $log
 }
 
 # ---------- discovery ----------
@@ -224,13 +224,13 @@ if ($StartAt) {
 }
 
 # ---------- state ----------
-# per phone: Phase = active | ready | pending | off | waiting ; Ip ; T0 ; ReadySince ; Retries ; Checked ; OffFor
+# per phone: Phase = active | ready | pending | off | waiting | settling ; Ip ; T0 ; ReadySince ; Retries ; Checked ; OffFor
 $st = @{}
 $recent = New-Object System.Collections.Generic.List[string]
 function Add-Recent($ip) { if ($ip) { $recent.Add($ip); while ($recent.Count -gt $RECENT_MAX) { $recent.RemoveAt(0) } } }
 function New-State($ip) {
-  if ($ip) { @{ Phase = "ready"; Ip = $ip; T0 = Get-Date; ReadySince = Get-Date; Retries = 0; Checked = $false; OffFor = $OffSeconds; LastHealth = Get-Date; LastRepair = [datetime]::MinValue } }
-  else { @{ Phase = "waiting"; Ip = $null; T0 = Get-Date; ReadySince = $null; Retries = 0; Checked = $true; OffFor = $OffSeconds; LastHealth = Get-Date; LastRepair = [datetime]::MinValue } }
+  if ($ip) { @{ Phase = "ready"; Ip = $ip; T0 = Get-Date; ReadySince = Get-Date; Retries = 0; Checked = $false; OffFor = $OffSeconds; LastHealth = Get-Date; LastRepair = [datetime]::MinValue; PrevIp = $null } }
+  else { @{ Phase = "waiting"; Ip = $null; T0 = Get-Date; ReadySince = $null; Retries = 0; Checked = $true; OffFor = $OffSeconds; LastHealth = Get-Date; LastRepair = [datetime]::MinValue; PrevIp = $null } }
 }
 foreach ($p in $tethered) { $st[$p.Serial] = New-State $startIps[$p.Serial]; if (-not $startIps[$p.Serial]) { Set-RadioOn $p.Serial } }
 
@@ -281,7 +281,7 @@ try {
           $el = ($now - $x.T0).TotalSeconds
           if (-not $x.Checked -and $el -ge 2) {
             $x.Checked = $true
-            if (Get-IpVia $p.IfIndex 1.5) {
+            if ((Get-IpVia $p.IfIndex 3) -or (Get-IpVia $p.IfIndex 3)) {
               Say "$($p.Label): mobile-data toggle has no effect -> using airplane mode for this phone." Yellow
               $script:phoneMode[$p.Serial] = "airplane"; Set-RadioOff $p.Serial; $x.T0 = Get-Date; $el = 0
             }
@@ -292,19 +292,33 @@ try {
           $ip = Get-IpVia $p.IfIndex 1.5
           if ($ip) {
             $otherIps = @($st.Keys | Where-Object { $_ -ne $p.Serial } | ForEach-Object { $st[$_].Ip })
-            if ($recent.Contains($ip) -or $otherIps -contains $ip) {
+            if ($script:phoneMode[$p.Serial] -eq "data" -and $x.PrevIp -and $ip -eq $x.PrevIp) {
+              # mobile-data toggle did not give a new IP (dual-SIM phones, sticky carrier session) -> airplane mode from now on
+              $script:phoneMode[$p.Serial] = "airplane"; $x.OffFor = $OffSeconds
+              Say "$($p.Label): mobile-data toggle keeps the same IP -> using airplane mode for this phone." Yellow
+              $x.Phase = "pending"; $x.T0 = Get-Date
+            } elseif ($recent.Contains($ip) -or $otherIps -contains $ip) {
               # never reuse a recent IP: keep re-rotating this phone, a bit longer off each time (max 15 s)
               $x.Retries++; $x.OffFor = [Math]::Min(15, $OffSeconds + 3 * $x.Retries); $x.Phase = "pending"; $x.T0 = Get-Date
               Say ("{0}: got a recently used IP {1}, re-rotating" -f $p.Label, $ip) DarkGray
             } else {
-              $x.Phase = "ready"; $x.Ip = $ip; $x.ReadySince = Get-Date; $x.Retries = 0; $x.OffFor = $OffSeconds; $x.LastHealth = Get-Date
-              Write-Log "ready" $p.Label $ip
+              # fresh IP: confirm it is stable for 3 s before offering this phone (phones often re-attach right after airplane mode)
+              $x.Phase = "settling"; $x.Ip = $ip; $x.T0 = Get-Date
             }
           } elseif (((Get-Date) - $x.T0).TotalSeconds -gt $ReconnectTimeoutSec) {
             Say "$($p.Label): no internet after $ReconnectTimeoutSec s -> forcing radio on again." Red
             if ($script:phoneMode[$p.Serial] -eq "airplane") { Invoke-Adb $p.Serial shell svc usb setFunctions rndis | Out-Null }
             Set-RadioOn $p.Serial; $x.T0 = Get-Date
             Write-Log "timeout" $p.Label ""
+          }
+        }
+        "settling" {
+          if (((Get-Date) - $x.T0).TotalSeconds -ge 3) {
+            $ip2 = Get-IpVia $p.IfIndex 2
+            if ($ip2 -and $ip2 -eq $x.Ip) {
+              $x.Phase = "ready"; $x.ReadySince = Get-Date; $x.Retries = 0; $x.OffFor = $OffSeconds; $x.LastHealth = Get-Date
+              Write-Log "ready" $p.Label $x.Ip
+            } else { $x.Phase = "waiting"; $x.Ip = $null }   # not stable yet: keep waiting (dedupe/escalation logic re-runs)
           }
         }
         "ready" {
@@ -340,7 +354,7 @@ try {
         $c = if ($r[0] -eq "NO") { "Red" } elseif ($g[0] -ne "IN") { "Yellow" } else { "Green" }
         Say ("#{0,-4} PC -> {1,-34} IP {2,-15} {3} {4} | websites see {5} ({6})" -f $switches, $target.Label, $fresh, $g[0], $g[1], $r[1], $r[0]) $c
         Write-Log "switch" $target.Label $fresh $r[1] $r[0]
-        if ($prev -and $st[$prev]) { $st[$prev].Phase = "pending"; $st[$prev].T0 = (Get-Date).AddSeconds($GraceSec); $st[$prev].Ip = $null }
+        if ($prev -and $st[$prev]) { $st[$prev].PrevIp = $st[$prev].Ip; $st[$prev].Phase = "pending"; $st[$prev].T0 = (Get-Date).AddSeconds($GraceSec); $st[$prev].Ip = $null }
         # schedule on a fixed grid so the interval doesn't drift
         $nextSwitch = $nextSwitch.AddSeconds($IntervalSec); if ($nextSwitch -le (Get-Date)) { $nextSwitch = (Get-Date).AddSeconds($IntervalSec) }
         $waitingNoticeShown = $false
